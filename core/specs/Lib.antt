@@ -1,0 +1,47 @@
+-- Mathematical specifications for template_audit_core.
+-- Contracts in src/lib.rt refer to these definitions via specs.<name>.
+
+from Prim.Native.Nat use ℕ, ◌+◌
+from native.Bool use leb
+from std.Bool use Bool, cond, true, false, ◌&&◌, ◌||◌, not
+
+-- Exact 7-bit risk bitmask for an Unraid Docker XML template:
+--   bit 0 (1):  privileged        (CRITICAL)
+--   bit 1 (2):  docker_sock_rw    (CRITICAL)
+--   bit 2 (4):  sensitive_host_rw (HIGH)
+--   bit 3 (8):  dangerous_cap     (HIGH)
+--   bit 4 (16): host_network      (WARN)
+--   bit 5 (32): docker_sock_ro    (WARN)
+--   bit 6 (64): unpinned_tag      (WARN)
+-- Returns 0 if and only if all 7 flags are false.
+abbrev pub template_risk : Bool → Bool → Bool → Bool → Bool → Bool → Bool → ℕ
+template_risk priv sock_rw sock_ro sens_rw host_net dang_cap unpinned =
+    (cond priv 1 0)
+    + (cond sock_rw 2 0)
+    + (cond sens_rw 4 0)
+    + (cond dang_cap 8 0)
+    + (cond host_net 16 0)
+    + (cond sock_ro 32 0)
+    + (cond unpinned 64 0)
+
+-- Boolean clean verdict: true iff all 7 risk flags are false.
+abbrev pub is_clean : Bool → Bool → Bool → Bool → Bool → Bool → Bool → Bool
+is_clean priv sock_rw sock_ro sens_rw host_net dang_cap unpinned =
+    not priv
+    && not sock_rw
+    && not sock_ro
+    && not sens_rw
+    && not host_net
+    && not dang_cap
+    && not unpinned
+
+-- Severity level from flags:
+--   0 = PASS
+--   1 = WARN
+--   2 = HIGH
+--   3 = CRITICAL
+abbrev pub severity_from_flags : Bool → Bool → Bool → Bool → Bool → Bool → Bool → ℕ
+severity_from_flags priv sock_rw sock_ro sens_rw host_net dang_cap unpinned =
+    cond (priv || sock_rw) 3
+        (cond (sens_rw || dang_cap) 2
+            (cond (host_net || sock_ro || unpinned) 1 0))

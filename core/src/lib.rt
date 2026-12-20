@@ -1,0 +1,217 @@
+//! Formally verified core logic for template-audit.
+//!
+//! Written in plain Rattle with #![total] (guaranteed never to panic and always
+//! terminate) and AnTT requires/ensures contracts checked at compile time.
+
+#![total]
+
+pub const RISK_PRIVILEGED: u8 = 1;
+pub const RISK_DOCKER_SOCK_RW: u8 = 2;
+pub const RISK_SENSITIVE_HOST_RW: u8 = 4;
+pub const RISK_DANGEROUS_CAP: u8 = 8;
+pub const RISK_HOST_NETWORK: u8 = 16;
+pub const RISK_DOCKER_SOCK_RO: u8 = 32;
+pub const RISK_UNPINNED_TAG: u8 = 64;
+
+pub const SEV_PASS: u8 = 0;
+pub const SEV_WARN: u8 = 1;
+pub const SEV_HIGH: u8 = 2;
+pub const SEV_CRITICAL: u8 = 3;
+
+pub const MOUNT_NORMAL: u8 = 0;
+pub const MOUNT_DOCKER_SOCK: u8 = 1;
+pub const MOUNT_SENSITIVE_HOST: u8 = 2;
+
+pub const CAP_NORMAL: u8 = 0;
+pub const CAP_ELEVATED: u8 = 1;
+pub const CAP_DANGEROUS: u8 = 2;
+
+/// Evaluates all seven template security risk flags into an exact 7-bit bitmask:
+/// - bit 0 (1):  privileged        (CRITICAL)
+/// - bit 1 (2):  docker_sock_rw    (CRITICAL)
+/// - bit 2 (4):  sensitive_host_rw (HIGH)
+/// - bit 3 (8):  dangerous_cap     (HIGH)
+/// - bit 4 (16): host_network      (WARN)
+/// - bit 5 (32): docker_sock_ro    (WARN)
+/// - bit 6 (64): unpinned_tag      (WARN)
+///
+/// Formally proves that result == 0 if and only if all 7 flags are false.
+pub fn evaluate_template_risk(
+    privileged: bool,
+    docker_sock_rw: bool,
+    docker_sock_ro: bool,
+    sensitive_host_rw: bool,
+    host_network: bool,
+    dangerous_cap: bool,
+    unpinned_tag: bool,
+) -> u8
+    ensures { result ≡ specs.template_risk privileged docker_sock_rw docker_sock_ro sensitive_host_rw host_network dangerous_cap unpinned_tag }
+    ensures { result ≤ 127 }
+    ensures { (result ≡ 0) ↔ (privileged ≡ false × docker_sock_rw ≡ false × docker_sock_ro ≡ false × sensitive_host_rw ≡ false × host_network ≡ false × dangerous_cap ≡ false × unpinned_tag ≡ false) }
+{
+    let b0: u8 = if privileged { RISK_PRIVILEGED } else { 0 };
+    let b1: u8 = if docker_sock_rw { RISK_DOCKER_SOCK_RW } else { 0 };
+    let b2: u8 = if sensitive_host_rw { RISK_SENSITIVE_HOST_RW } else { 0 };
+    let b3: u8 = if dangerous_cap { RISK_DANGEROUS_CAP } else { 0 };
+    let b4: u8 = if host_network { RISK_HOST_NETWORK } else { 0 };
+    let b5: u8 = if docker_sock_ro { RISK_DOCKER_SOCK_RO } else { 0 };
+    let b6: u8 = if unpinned_tag { RISK_UNPINNED_TAG } else { 0 };
+    b0 + b1 + b2 + b3 + b4 + b5 + b6
+}
+
+/// Maps a risk bitmask code to a severity level:
+///   0 = PASS     (code == 0)
+///   1 = WARN     (non-zero, no CRITICAL or HIGH bits)
+///   2 = HIGH     (bits 2 or 3 set, no CRITICAL bits)
+///   3 = CRITICAL (bits 0 or 1 set)
+///
+/// Formally proves result <= 3 and (result == 0 iff code == 0).
+pub fn severity_level(code: u8) -> u8
+    ensures { result ≤ 3 }
+    ensures { (result ≡ 0) ↔ (code ≡ 0) }
+{
+    if code == 0 {
+        SEV_PASS
+    } else if (code % 4) != 0 {
+        SEV_CRITICAL
+    } else if ((code / 4) % 4) != 0 {
+        SEV_HIGH
+    } else {
+        SEV_WARN
+    }
+}
+
+/// Returns true iff all seven template risk flags are false.
+/// Formally proved equivalent to evaluate_template_risk(...) == 0.
+pub fn is_clean(
+    privileged: bool,
+    docker_sock_rw: bool,
+    docker_sock_ro: bool,
+    sensitive_host_rw: bool,
+    host_network: bool,
+    dangerous_cap: bool,
+    unpinned_tag: bool,
+) -> bool
+    ensures { result ≡ specs.is_clean privileged docker_sock_rw docker_sock_ro sensitive_host_rw host_network dangerous_cap unpinned_tag }
+    ensures { (result ≡ true) ↔ (specs.template_risk privileged docker_sock_rw docker_sock_ro sensitive_host_rw host_network dangerous_cap unpinned_tag ≡ 0) }
+{
+    evaluate_template_risk(
+        privileged,
+        docker_sock_rw,
+        docker_sock_ro,
+        sensitive_host_rw,
+        host_network,
+        dangerous_cap,
+        unpinned_tag,
+    ) == 0
+}
+
+/// Classifies a host mount path without panicking:
+///   0 = MOUNT_NORMAL
+///   1 = MOUNT_DOCKER_SOCK (/var/run/docker.sock or /run/docker.sock)
+///   2 = MOUNT_SENSITIVE_HOST (/, /boot, /boot/..., /etc, /etc/..., /root, /root/..., /var/run, /var/run/...)
+pub fn classify_mount_sensitivity(path: &[u8]) -> u8
+    ensures { result ≤ 2 }
+{
+    let n = path.len();
+    if n == 0 {
+        return MOUNT_NORMAL;
+    }
+    // Exact "/" (47)
+    if n == 1 && path[0] == 47 {
+        return MOUNT_SENSITIVE_HOST;
+    }
+    // Exact "/var/run/docker.sock" (len 20)
+    // '/'=47 'v'=118 'a'=97 'r'=114 '/'=47 'r'=114 'u'=117 'n'=110 '/'=47
+    // 'd'=100 'o'=111 'c'=99 'k'=107 'e'=101 'r'=114 '.'=46 's'=115 'o'=111 'c'=99 'k'=107
+    if n == 20
+        && path[0] == 47 && path[1] == 118 && path[2] == 97 && path[3] == 114
+        && path[4] == 47 && path[5] == 114 && path[6] == 117 && path[7] == 110
+        && path[8] == 47 && path[9] == 100 && path[10] == 111 && path[11] == 99
+        && path[12] == 107 && path[13] == 101 && path[14] == 114 && path[15] == 46
+        && path[16] == 115 && path[17] == 111 && path[18] == 99 && path[19] == 107
+    {
+        return MOUNT_DOCKER_SOCK;
+    }
+    // Exact "/run/docker.sock" (len 16)
+    if n == 16
+        && path[0] == 47 && path[1] == 114 && path[2] == 117 && path[3] == 110
+        && path[4] == 47 && path[5] == 100 && path[6] == 111 && path[7] == 99
+        && path[8] == 107 && path[9] == 101 && path[10] == 114 && path[11] == 46
+        && path[12] == 115 && path[13] == 111 && path[14] == 99 && path[15] == 107
+    {
+        return MOUNT_DOCKER_SOCK;
+    }
+    // "/etc" (len 4) or "/etc/..." (len >= 5 and path[4] == '/')
+    // '/'=47 'e'=101 't'=116 'c'=99
+    if n >= 4 && path[0] == 47 && path[1] == 101 && path[2] == 116 && path[3] == 99 {
+        if n == 4 {
+            return MOUNT_SENSITIVE_HOST;
+        }
+        if path[4] == 47 {
+            return MOUNT_SENSITIVE_HOST;
+        }
+    }
+    // "/boot" (len 5) or "/boot/..."
+    // '/'=47 'b'=98 'o'=111 'o'=111 't'=116
+    if n >= 5 && path[0] == 47 && path[1] == 98 && path[2] == 111 && path[3] == 111 && path[4] == 116 {
+        if n == 5 {
+            return MOUNT_SENSITIVE_HOST;
+        }
+        if path[5] == 47 {
+            return MOUNT_SENSITIVE_HOST;
+        }
+    }
+    // "/root" (len 5) or "/root/..."
+    // '/'=47 'r'=114 'o'=111 'o'=111 't'=116
+    if n >= 5 && path[0] == 47 && path[1] == 114 && path[2] == 111 && path[3] == 111 && path[4] == 116 {
+        if n == 5 {
+            return MOUNT_SENSITIVE_HOST;
+        }
+        if path[5] == 47 {
+            return MOUNT_SENSITIVE_HOST;
+        }
+    }
+    // "/var/run" (len 8) or "/var/run/..."
+    if n >= 8
+        && path[0] == 47 && path[1] == 118 && path[2] == 97 && path[3] == 114
+        && path[4] == 47 && path[5] == 114 && path[6] == 117 && path[7] == 110
+    {
+        if n == 8 {
+            return MOUNT_SENSITIVE_HOST;
+        }
+        if path[8] == 47 {
+            return MOUNT_SENSITIVE_HOST;
+        }
+    }
+    MOUNT_NORMAL
+}
+
+/// Classifies an uppercase Linux capability name (without "CAP_" prefix) without panicking:
+///   0 = CAP_NORMAL
+///   1 = CAP_ELEVATED  (NET_ADMIN)
+///   2 = CAP_DANGEROUS (ALL, SYS_ADMIN)
+pub fn classify_cap_danger(cap: &[u8]) -> u8
+    ensures { result ≤ 2 }
+{
+    let n = cap.len();
+    // "ALL" = [65, 76, 76]
+    if n == 3 && cap[0] == 65 && cap[1] == 76 && cap[2] == 76 {
+        return CAP_DANGEROUS;
+    }
+    // "SYS_ADMIN" = [83, 89, 83, 95, 65, 68, 77, 73, 78] (len 9)
+    if n == 9
+        && cap[0] == 83 && cap[1] == 89 && cap[2] == 83 && cap[3] == 95
+        && cap[4] == 65 && cap[5] == 68 && cap[6] == 77 && cap[7] == 73 && cap[8] == 78
+    {
+        return CAP_DANGEROUS;
+    }
+    // "NET_ADMIN" = [78, 69, 84, 95, 65, 68, 77, 73, 78] (len 9)
+    if n == 9
+        && cap[0] == 78 && cap[1] == 69 && cap[2] == 84 && cap[3] == 95
+        && cap[4] == 65 && cap[5] == 68 && cap[6] == 77 && cap[7] == 73 && cap[8] == 78
+    {
+        return CAP_ELEVATED;
+    }
+    CAP_NORMAL
+}

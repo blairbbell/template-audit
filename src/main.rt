@@ -1,0 +1,709 @@
+#![dialect(Rust)]
+
+//! template-audit: strictly read-only Unraid Docker XML template security auditor.
+//!
+//! Calls formally verified core functions from template_audit_core (plain Rattle + AnTT):
+//!   - template_audit_core::evaluate_template_risk
+//!   - template_audit_core::severity_level
+//!   - template_audit_core::is_clean
+//!   - template_audit_core::classify_mount_sensitivity
+//!   - template_audit_core::classify_cap_danger
+//!
+//! Strictly read-only: never modifies any template or file, never touches containers,
+//! and never reads or prints <Config Type="Variable"> values.
+
+use std::env;
+use std::fs;
+use std::path::Path;
+use std::process;
+
+const DEFAULT_TEMPLATES_DIR: &str = "./templates";
+
+struct CliConfig {
+    templates_dir: String,
+    only: Option<String>,
+    summary_only: bool,
+    strict: bool,
+    fail_on_warn: bool,
+}
+
+struct TemplateReport {
+    name: String,
+    file_name: String,
+    repository: String,
+    risk_code: u8,
+    severity: u8,
+    clean: bool,
+    findings: Vec<String>,
+    notes: Vec<String>,
+}
+
+fn print_usage() {
+    println!("template-audit - formally verified Unraid Docker XML template security auditor (Rattle)");
+    println!();
+    println!("USAGE:");
+    println!("  template-audit [OPTIONS]");
+    println!();
+    println!("OPTIONS:");
+    println!("  --templates-dir PATH   Directory containing Unraid Docker XML templates");
+    println!("                         (default: {DEFAULT_TEMPLATES_DIR}; point it at your");
+    println!("                         Docker XML template directory)");
+    println!("  --only NAME            Audit only the template matching container Name or filename stem");
+    println!("  --summary-only         Print only counts and overall verdict");
+    println!("  --strict               Exit 1 if any HIGH or CRITICAL findings exist (default)");
+    println!("  --fail-on-warn         Exit 1 if any non-PASS (WARN, HIGH, or CRITICAL) findings exist");
+    println!("  -h, --help             Show this help message");
+    println!();
+    println!("EXIT CODES:");
+    println!("  0  Audit passed threshold (no HIGH/CRITICAL by default; all PASS with --fail-on-warn)");
+    println!("  1  Findings exceeded threshold");
+    println!("  2  Usage or I/O error");
+}
+
+fn parse_args() -> Result<CliConfig, String> {
+    let mut cfg = CliConfig {
+        templates_dir: DEFAULT_TEMPLATES_DIR.to_string(),
+        only: None,
+        summary_only: false,
+        strict: false,
+        fail_on_warn: false,
+    };
+
+    let args: Vec<String> = env::args().skip(1).collect();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                print_usage();
+                process::exit(0);
+            }
+            "--templates-dir" => {
+                i += 1;
+                if i >= args.len() {
+                    return Err("--templates-dir requires a PATH argument".to_string());
+                }
+                cfg.templates_dir = args[i].clone();
+            }
+            "--only" => {
+                i += 1;
+                if i >= args.len() {
+                    return Err("--only requires a NAME argument".to_string());
+                }
+                cfg.only = Some(args[i].clone());
+            }
+            "--summary-only" => {
+                cfg.summary_only = true;
+            }
+            "--strict" => {
+                cfg.strict = true;
+            }
+            "--fail-on-warn" => {
+                cfg.fail_on_warn = true;
+            }
+            other => {
+                return Err(format!("unknown argument: {other}"));
+            }
+        }
+        i += 1;
+    }
+
+    Ok(cfg)
+}
+
+fn strip_xml_comments(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find("<!--") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 4..];
+        if let Some(end) = after.find("-->") {
+            rest = &after[end + 3..];
+        } else {
+            return out;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn decode_xml_entities(s: &str) -> String {
+    let mut out = s.replace("&amp;", "&");
+    out = out.replace("&lt;", "<");
+    out = out.replace("&gt;", ">");
+    out = out.replace("&quot;", "\"");
+    out = out.replace("&apos;", "'");
+    out
+}
+
+fn unwrap_cdata(s: &str) -> &str {
+    let t = s.trim();
+    if t.starts_with("<![CDATA[") && t.ends_with("]]>") && t.len() >= 12 {
+        &t[9..t.len() - 3]
+    } else {
+        t
+    }
+}
+
+/// Extracts the inner text of the first simple XML element <tag>...</tag> (or <tag ...>...</tag>).
+fn extract_tag_text(xml: &str, tag: &str) -> Option<String> {
+    let open_prefix = format!("<{tag}");
+    let close_tag = format!("</{tag}>");
+    let mut search_from = 0;
+    while let Some(rel) = xml[search_from..].find(&open_prefix) {
+        let start = search_from + rel;
+        let after_name = start + open_prefix.len();
+        if after_name >= xml.len() {
+            return None;
+        }
+        let next_byte = xml.as_bytes()[after_name];
+        if next_byte != b'>' && next_byte != b' ' && next_byte != b'\t' && next_byte != b'\n' && next_byte != b'\r' && next_byte != b'/' {
+            search_from = after_name;
+            continue;
+        }
+        let tag_end = find_tag_close(xml, after_name)?;
+        if tag_end > 0 && xml.as_bytes()[tag_end - 1] == b'/' {
+            return Some(String::new());
+        }
+        let body_start = tag_end + 1;
+        let close_rel = xml[body_start..].find(&close_tag)?;
+        let raw = &xml[body_start..body_start + close_rel];
+        return Some(decode_xml_entities(unwrap_cdata(raw)).trim().to_string());
+    }
+    None
+}
+
+fn find_tag_close(xml: &str, start: usize) -> Option<usize> {
+    let bytes = xml.as_bytes();
+    let mut i = start;
+    let mut quote: u8 = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if quote != 0 {
+            if b == quote {
+                quote = 0;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = b;
+        } else if b == b'>' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn extract_attr(attrs: &str, name: &str) -> Option<String> {
+    let bytes = attrs.as_bytes();
+    let name_bytes = name.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let key_start = i;
+        while i < bytes.len() && bytes[i] != b'=' && !bytes[i].is_ascii_whitespace() && bytes[i] != b'/' {
+            i += 1;
+        }
+        let key_end = i;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'=' {
+            continue;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let val_start;
+        let val_end;
+        if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let q = bytes[i];
+            i += 1;
+            val_start = i;
+            while i < bytes.len() && bytes[i] != q {
+                i += 1;
+            }
+            val_end = i;
+            if i < bytes.len() {
+                i += 1;
+            }
+        } else {
+            val_start = i;
+            while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            val_end = i;
+        }
+        let key = &bytes[key_start..key_end];
+        if key.eq_ignore_ascii_case(name_bytes) {
+            let raw = &attrs[val_start..val_end];
+            return Some(decode_xml_entities(raw));
+        }
+    }
+    None
+}
+
+struct PathMount {
+    host_path: String,
+    target: String,
+    mode: String,
+    read_only: bool,
+}
+
+fn mode_is_ro(mode: &str) -> bool {
+    for part in mode.split(',') {
+        if part.trim().eq_ignore_ascii_case("ro") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Extracts ONLY <Config Type="Path" ...>host_path</Config> entries.
+/// Deliberately skips all other Config types (including Type="Variable") without reading their values.
+fn extract_path_configs(xml: &str) -> Vec<PathMount> {
+    let mut mounts = Vec::new();
+    let mut pos = 0;
+    while let Some(rel) = xml[pos..].find("<Config") {
+        let start = pos + rel;
+        let after = start + 7;
+        if after >= xml.len() {
+            break;
+        }
+        let next_b = xml.as_bytes()[after];
+        if next_b != b' ' && next_b != b'\t' && next_b != b'\n' && next_b != b'\r' && next_b != b'>' && next_b != b'/' {
+            pos = after;
+            continue;
+        }
+        let tag_end = match find_tag_close(xml, after) {
+            Some(e) => e,
+            None => break,
+        };
+        let self_closing = tag_end > 0 && xml.as_bytes()[tag_end - 1] == b'/';
+        let attrs_end = if self_closing { tag_end - 1 } else { tag_end };
+        let attrs = &xml[after..attrs_end];
+
+        let cfg_type = extract_attr(attrs, "Type").unwrap_or_default();
+        if self_closing {
+            pos = tag_end + 1;
+            continue;
+        }
+
+        let body_start = tag_end + 1;
+        let close_rel = match xml[body_start..].find("</Config>") {
+            Some(c) => c,
+            None => break,
+        };
+        let next_pos = body_start + close_rel + 9;
+
+        if cfg_type.eq_ignore_ascii_case("Path") {
+            let raw_body = &xml[body_start..body_start + close_rel];
+            let host_path = decode_xml_entities(unwrap_cdata(raw_body)).trim().to_string();
+            if !host_path.is_empty() {
+                let mode = extract_attr(attrs, "Mode").unwrap_or_else(|| "rw".to_string());
+                let target = extract_attr(attrs, "Target").unwrap_or_default();
+                let read_only = mode_is_ro(&mode);
+                mounts.push(PathMount {
+                    host_path,
+                    target,
+                    mode,
+                    read_only,
+                });
+            }
+        }
+        pos = next_pos;
+    }
+    mounts
+}
+
+fn normalize_host_path(path: &str) -> String {
+    let trimmed = path.trim();
+    if trimmed == "/" {
+        return "/".to_string();
+    }
+    trimmed.trim_end_matches('/').to_string()
+}
+
+fn is_unpinned_repository(repo: &str) -> bool {
+    let r = repo.trim();
+    if r.is_empty() {
+        return true;
+    }
+    if r.contains('@') {
+        return false;
+    }
+    let after_slash = match r.rfind('/') {
+        Some(idx) => &r[idx + 1..],
+        None => r,
+    };
+    match after_slash.rfind(':') {
+        None => true,
+        Some(idx) => {
+            let tag = &after_slash[idx + 1..];
+            tag.is_empty() || tag.eq_ignore_ascii_case("latest")
+        }
+    }
+}
+
+fn tokenize_extra_params(s: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    for ch in s.chars() {
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            } else {
+                cur.push(ch);
+            }
+        } else if in_double {
+            if ch == '"' {
+                in_double = false;
+            } else {
+                cur.push(ch);
+            }
+        } else {
+            match ch {
+                '\'' => in_single = true,
+                '"' => in_double = true,
+                c if c.is_whitespace() => {
+                    if !cur.is_empty() {
+                        tokens.push(cur);
+                        cur = String::new();
+                    }
+                }
+                c => cur.push(c),
+            }
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
+}
+
+fn normalize_cap_name(raw: &str) -> String {
+    let upper = raw.trim().to_ascii_uppercase();
+    if let Some(stripped) = upper.strip_prefix("CAP_") {
+        stripped.to_string()
+    } else {
+        upper
+    }
+}
+
+fn audit_template(path: &Path) -> Result<TemplateReport, String> {
+    let file_name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| path.display().to_string());
+    let raw = fs::read_to_string(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    let xml = strip_xml_comments(&raw);
+
+    let name = extract_tag_text(&xml, "Name")
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| file_name.trim_end_matches(".xml").to_string());
+    let repository = extract_tag_text(&xml, "Repository").unwrap_or_default();
+    let privileged_raw = extract_tag_text(&xml, "Privileged").unwrap_or_default();
+    let network_raw = extract_tag_text(&xml, "Network").unwrap_or_default();
+    let extra_params = extract_tag_text(&xml, "ExtraParams").unwrap_or_default();
+
+    let mut privileged = privileged_raw.eq_ignore_ascii_case("true");
+    let mut docker_sock_rw = false;
+    let mut docker_sock_ro = false;
+    let mut sensitive_host_rw = false;
+    let mut host_network = network_raw.eq_ignore_ascii_case("host");
+    let mut dangerous_cap = false;
+    let unpinned_tag = is_unpinned_repository(&repository);
+
+    let mut findings: Vec<String> = Vec::new();
+    let mut notes: Vec<String> = Vec::new();
+
+    if privileged {
+        findings.push("CRITICAL: <Privileged>true</Privileged>".to_string());
+    }
+
+    let path_mounts = extract_path_configs(&xml);
+    for m in &path_mounts {
+        let norm = normalize_host_path(&m.host_path);
+        let cls = template_audit_core::classify_mount_sensitivity(norm.as_bytes());
+        if cls == template_audit_core::MOUNT_DOCKER_SOCK {
+            if m.read_only {
+                docker_sock_ro = true;
+                findings.push(format!("WARN: docker.sock mounted RO ({} -> {}, mode={})", norm, m.target, m.mode));
+            } else {
+                docker_sock_rw = true;
+                findings.push(format!("CRITICAL: docker.sock mounted RW ({} -> {}, mode={})", norm, m.target, m.mode));
+            }
+        } else if cls == template_audit_core::MOUNT_SENSITIVE_HOST && !m.read_only {
+            sensitive_host_rw = true;
+            findings.push(format!("HIGH: sensitive host path mounted RW ({} -> {}, mode={})", norm, m.target, m.mode));
+        }
+    }
+
+    let tokens = tokenize_extra_params(&extra_params);
+    let mut idx = 0;
+    while idx < tokens.len() {
+        let tok = tokens[idx].as_str();
+        if tok == "--privileged" || tok.eq_ignore_ascii_case("--privileged=true") {
+            if !privileged {
+                privileged = true;
+                findings.push("CRITICAL: --privileged in <ExtraParams>".to_string());
+            }
+        } else if tok == "--net=host" || tok == "--network=host" {
+            if !host_network {
+                host_network = true;
+            }
+        } else if (tok == "--net" || tok == "--network") && idx + 1 < tokens.len() {
+            idx += 1;
+            if tokens[idx].eq_ignore_ascii_case("host") && !host_network {
+                host_network = true;
+            }
+        } else if let Some(cap_val) = tok.strip_prefix("--cap-add=") {
+            let cap = normalize_cap_name(cap_val);
+            let cls = template_audit_core::classify_cap_danger(cap.as_bytes());
+            if cls == template_audit_core::CAP_DANGEROUS {
+                dangerous_cap = true;
+                findings.push(format!("HIGH: dangerous capability --cap-add={cap}"));
+            } else if cls == template_audit_core::CAP_ELEVATED {
+                notes.push(format!("note: elevated network capability --cap-add={cap}"));
+            }
+        } else if tok == "--cap-add" && idx + 1 < tokens.len() {
+            idx += 1;
+            let cap = normalize_cap_name(&tokens[idx]);
+            let cls = template_audit_core::classify_cap_danger(cap.as_bytes());
+            if cls == template_audit_core::CAP_DANGEROUS {
+                dangerous_cap = true;
+                findings.push(format!("HIGH: dangerous capability --cap-add {cap}"));
+            } else if cls == template_audit_core::CAP_ELEVATED {
+                notes.push(format!("note: elevated network capability --cap-add {cap}"));
+            }
+        } else if tok == "-v" || tok == "--volume" {
+            if idx + 1 < tokens.len() {
+                idx += 1;
+                let spec = &tokens[idx];
+                let parts: Vec<&str> = spec.split(':').collect();
+                if parts.len() >= 2 {
+                    let norm = normalize_host_path(parts[0]);
+                    let ro = parts.get(2).map(|m| mode_is_ro(m)).unwrap_or(false);
+                    let cls = template_audit_core::classify_mount_sensitivity(norm.as_bytes());
+                    if cls == template_audit_core::MOUNT_DOCKER_SOCK {
+                        if ro {
+                            docker_sock_ro = true;
+                            findings.push(format!("WARN: ExtraParams docker.sock mounted RO ({norm})"));
+                        } else {
+                            docker_sock_rw = true;
+                            findings.push(format!("CRITICAL: ExtraParams docker.sock mounted RW ({norm})"));
+                        }
+                    } else if cls == template_audit_core::MOUNT_SENSITIVE_HOST && !ro {
+                        sensitive_host_rw = true;
+                        findings.push(format!("HIGH: ExtraParams sensitive host path mounted RW ({norm})"));
+                    }
+                }
+            }
+        }
+        idx += 1;
+    }
+
+    if host_network {
+        findings.push("WARN: host network mode (<Network>host</Network>)".to_string());
+    }
+    if unpinned_tag {
+        let display_repo = if repository.is_empty() {
+            "<empty>"
+        } else {
+            repository.as_str()
+        };
+        findings.push(format!("WARN: unpinned image tag ({display_repo})"));
+    }
+
+    let risk_code = template_audit_core::evaluate_template_risk(
+        privileged,
+        docker_sock_rw,
+        docker_sock_ro,
+        sensitive_host_rw,
+        host_network,
+        dangerous_cap,
+        unpinned_tag,
+    );
+    let severity = template_audit_core::severity_level(risk_code);
+    let clean = template_audit_core::is_clean(
+        privileged,
+        docker_sock_rw,
+        docker_sock_ro,
+        sensitive_host_rw,
+        host_network,
+        dangerous_cap,
+        unpinned_tag,
+    );
+
+    Ok(TemplateReport {
+        name,
+        file_name,
+        repository,
+        risk_code,
+        severity,
+        clean,
+        findings,
+        notes,
+    })
+}
+
+fn severity_label(sev: u8) -> &'static str {
+    match sev {
+        template_audit_core::SEV_CRITICAL => "CRITICAL",
+        template_audit_core::SEV_HIGH => "HIGH",
+        template_audit_core::SEV_WARN => "WARN",
+        _ => "PASS",
+    }
+}
+
+fn main() {
+    let cfg = match parse_args() {
+        Ok(c) => c,
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            eprintln!("run with --help for usage");
+            process::exit(2);
+        }
+    };
+
+    let dir_entries = match fs::read_dir(&cfg.templates_dir) {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln!("error: cannot read templates directory '{}': {e}", cfg.templates_dir);
+            process::exit(2);
+        }
+    };
+
+    let mut xml_paths = Vec::new();
+    for entry in dir_entries {
+        match entry {
+            Ok(ent) => {
+                let p = ent.path();
+                if p.is_file() {
+                    if let Some(ext) = p.extension() {
+                        if ext.to_string_lossy().eq_ignore_ascii_case("xml") {
+                            xml_paths.push(p);
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("error: reading directory entry in '{}': {e}", cfg.templates_dir);
+                process::exit(2);
+            }
+        }
+    }
+    xml_paths.sort();
+
+    let mut reports = Vec::new();
+    for p in &xml_paths {
+        match audit_template(p) {
+            Ok(r) => {
+                if let Some(ref filter) = cfg.only {
+                    let stem = r.file_name.trim_end_matches(".xml");
+                    if !r.name.eq_ignore_ascii_case(filter) && !stem.eq_ignore_ascii_case(filter) {
+                        continue;
+                    }
+                }
+                reports.push(r);
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                process::exit(2);
+            }
+        }
+    }
+
+    if let Some(ref filter) = cfg.only {
+        if reports.is_empty() {
+            eprintln!("error: no template matched --only '{filter}' in '{}'", cfg.templates_dir);
+            process::exit(2);
+        }
+    }
+
+    reports.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+
+    let mut crit_list: Vec<&TemplateReport> = Vec::new();
+    let mut high_list: Vec<&TemplateReport> = Vec::new();
+    let mut warn_list: Vec<&TemplateReport> = Vec::new();
+    let mut pass_list: Vec<&TemplateReport> = Vec::new();
+
+    for r in &reports {
+        match r.severity {
+            template_audit_core::SEV_CRITICAL => crit_list.push(r),
+            template_audit_core::SEV_HIGH => high_list.push(r),
+            template_audit_core::SEV_WARN => warn_list.push(r),
+            _ => pass_list.push(r),
+        }
+    }
+
+    println!("template-audit (Rattle formally verified core)");
+    println!("Templates dir: {} ({} audited)", cfg.templates_dir, reports.len());
+    println!();
+
+    if !cfg.summary_only {
+        for (label, list) in [
+            ("CRITICAL", &crit_list),
+            ("HIGH", &high_list),
+            ("WARN", &warn_list),
+            ("PASS", &pass_list),
+        ] {
+            println!("=== {label} ({}) ===", list.len());
+            if list.is_empty() {
+                println!("  (none)");
+            } else {
+                for r in list {
+                    let status = if r.clean { "clean" } else { severity_label(r.severity) };
+                    println!("  {} [{} | code={}] ({})", r.name, status, r.risk_code, r.repository);
+                    for f in &r.findings {
+                        println!("    - {f}");
+                    }
+                    for n in &r.notes {
+                        println!("    - {n}");
+                    }
+                }
+            }
+            println!();
+        }
+    }
+
+    println!("=== SUMMARY ===");
+    println!("  Total audited : {}", reports.len());
+    println!("  CRITICAL      : {}", crit_list.len());
+    println!("  HIGH          : {}", high_list.len());
+    println!("  WARN          : {}", warn_list.len());
+    println!("  PASS          : {}", pass_list.len());
+
+    let has_high_or_crit = !crit_list.is_empty() || !high_list.is_empty();
+    let has_any_non_pass = has_high_or_crit || !warn_list.is_empty();
+
+    let exit_code = if cfg.fail_on_warn {
+        if has_any_non_pass { 1 } else { 0 }
+    } else if cfg.strict || has_high_or_crit {
+        if has_high_or_crit { 1 } else { 0 }
+    } else {
+        0
+    };
+
+    let verdict = if !crit_list.is_empty() {
+        "CRITICAL FINDINGS"
+    } else if !high_list.is_empty() {
+        "HIGH FINDINGS"
+    } else if !warn_list.is_empty() {
+        "WARNINGS ONLY"
+    } else {
+        "ALL PASS"
+    };
+
+    println!("Verdict: {verdict} (exit={exit_code})");
+    process::exit(exit_code);
+}
